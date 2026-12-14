@@ -198,7 +198,7 @@ class BridgeApp:
                  meeting_guard: Callable[[float], bool] | None = None,
                  relay: MeetingRoomRelay | None = None,
                  muse_meeting: MuseMeetingWorker | None = None,
-                 presser: Any = None) -> None:
+                 presser: Any = None, scheduled_cards: Any = None) -> None:
         self.cfg = cfg
         self.bot = cfg.bots[bot_key]
         self.bot_user_id = bot_user_id
@@ -250,6 +250,9 @@ class BridgeApp:
             except Exception as exc:
                 self._log("approval_presser_unavailable", error=_error_code(exc))
         self.presser = presser
+        # 예약 일이 보낸 승인 카드(대기함) 슬랙 사본 — 진입점이 본 창 봇에만 만들어 넘긴다.
+        self.scheduled_cards = scheduled_cards
+        self._scheduled_error: str | None = None
         self._mirror_no_dm_logged = False
         self._mirror_error: str | None = None
         # 버스 1:1 사본(side_channel 가 쓴다) — 본 창 세션일 때만 비운다. 는 클로드 봇이 아니다.
@@ -378,6 +381,7 @@ class BridgeApp:
         # 못 올린 선제 말은 뮤즈를 다시 열지 않고 다음 틱에 한 번만 다시 보낸다.
         self._drain_unsolicited()
         self._drain_mirror()
+        self._drain_scheduled_cards(now)
         self._drain_tee()
         if self.relay is not None:
             self._drain_room_inbox()
@@ -743,6 +747,20 @@ class BridgeApp:
                 continue
             self._log("mirrored", key=post.key, chars=len(post.text))
 
+    def _drain_scheduled_cards(self, now: float) -> None:
+        """예약 일 승인 카드를 1:1 에 올리고, 다른 곳에서 답한 카드를 닫는다. 실패가 틱을 끝내지 않는다."""
+        if self.scheduled_cards is None:
+            return
+        try:
+            self.scheduled_cards.tick(now, self._owner_dm, self.port, self._log)
+        except Exception as exc:
+            code = _error_code(exc)
+            if code != self._scheduled_error:  # 같은 오류가 이어지면 0.5초마다 쓰지 않는다
+                self._log("scheduled_cards_failed", error=code)
+            self._scheduled_error = code
+            return
+        self._scheduled_error = None
+
     # ── 승인 카드: 단추 올리기·누르기·답함 고치기 ──────────────────────────
     @staticmethod
     def _head_line(q: dict) -> str:
@@ -794,6 +812,9 @@ class BridgeApp:
         actions = payload.get("actions")
         action = actions[0] if isinstance(actions, list) and actions and isinstance(actions[0], dict) else {}
         action_id = str(action.get("action_id") or "")
+        if self.scheduled_cards is not None and self.scheduled_cards.wants(action_id):
+            self.scheduled_cards.on_action(payload, action, self.port, self._log, self._enqueue)
+            return
         if not action_id.startswith(approval.ACTION_PREFIX):
             return
         try:
