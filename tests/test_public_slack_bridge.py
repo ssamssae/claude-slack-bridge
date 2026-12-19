@@ -144,15 +144,15 @@ class PublicPackageTest(unittest.TestCase):
 
     def test_version_matches_package(self) -> None:
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.1.1"', text)
-        self.assertEqual(VERSION, "0.1.1")
-        self.assertEqual(__version__, "0.1.1")
+        self.assertIn('version = "0.1.2"', text)
+        self.assertEqual(VERSION, "0.1.2")
+        self.assertEqual(__version__, "0.1.2")
         buf = io.StringIO()
         with redirect_stdout(buf):
             with self.assertRaises(SystemExit) as caught:
                 main(["--version"])
         self.assertEqual(caught.exception.code, 0)
-        self.assertIn("0.1.1", buf.getvalue())
+        self.assertIn("0.1.2", buf.getvalue())
 
     def test_package_links_to_public_repository(self) -> None:
         # The PyPI page shows these links; without them a reader cannot find the source or issues.
