@@ -338,7 +338,7 @@ class MuseWatchState:
         queue = []
         for item in data.get("queue") or []:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] and isinstance(item.get("text"), str):
-                queue.append({"id": item["id"], "text": item["text"]})
+                queue.append(_watch_item(item))
         return {
             "primed": bool(data.get("primed")),
             "ids": ids,
@@ -357,7 +357,7 @@ class MuseWatchState:
             "watched_at": data.get("watched_at"),
             "retry": _watch_retry(data.get("retry")),
             "queue": [
-                {"id": item["id"], "text": item["text"]}
+                _watch_item(item)
                 for item in data.get("queue") or []
                 if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
             ],
@@ -391,7 +391,20 @@ def _watch_retry(raw: object) -> dict | None:
         attempts = int(raw.get("attempts") or 0)
     except (TypeError, ValueError):
         attempts = 0
-    return {"id": mid, "text": text, "attempts": attempts}
+    out = _watch_item(raw)
+    out["attempts"] = attempts
+    return out
+
+
+def _watch_item(raw: dict) -> dict:
+    """대기·재시도 글 한 칸: id·글 + 있으면 선택지 글자들. 글자가 아닌 선택지는 버린다."""
+    out = {"id": raw["id"], "text": raw["text"]}
+    choices = raw.get("choices")
+    if isinstance(choices, list):
+        picks = [c for c in choices if isinstance(c, str) and c]
+        if picks:
+            out["choices"] = picks
+    return out
 
 
 class Outbox:
