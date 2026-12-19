@@ -198,7 +198,7 @@ class BridgeApp:
                  meeting_guard: Callable[[float], bool] | None = None,
                  relay: MeetingRoomRelay | None = None,
                  muse_meeting: MuseMeetingWorker | None = None,
-                 presser: Any = None, scheduled_cards: Any = None) -> None:
+                 presser: Any = None, scheduled_cards: Any = None, muse_choices: Any = None) -> None:
         self.cfg = cfg
         self.bot = cfg.bots[bot_key]
         self.bot_user_id = bot_user_id
@@ -271,6 +271,9 @@ class BridgeApp:
             if muse_meeting.log is None:
                 muse_meeting.log = self._log
         self.muse_meeting = muse_meeting
+        #  선택지 단추: 진입점이 relay=muse 봇에만 만들어 넘긴다. 그 밖 봇은 None.
+        # 누르면 그 글자를 새 슬랙 말처럼 줄에 세운다.
+        self.muse_choices = muse_choices
         self._compact_queue()
         self._compact_seen()
         self._close_lost_jobs()
@@ -637,7 +640,8 @@ class BridgeApp:
         retry = st.get("retry")
         if isinstance(retry, dict) and retry.get("id"):
             attempts = int(retry.get("attempts") or 0) + 1
-            result = self._post_unsolicited(str(retry["id"]), str(retry.get("text") or ""), attempts)
+            result = self._post_unsolicited(str(retry["id"]), str(retry.get("text") or ""), attempts,
+                                            retry.get("choices"))
             ids = set(st.get("ids") or [])
             if result == "retry":
                 retry["attempts"] = attempts
@@ -653,10 +657,12 @@ class BridgeApp:
         if not queue:
             return
         item = queue[0]
-        result = self._post_unsolicited(str(item["id"]), str(item.get("text") or ""), 1)
+        result = self._post_unsolicited(str(item["id"]), str(item.get("text") or ""), 1, item.get("choices"))
         ids = set(st.get("ids") or [])
         if result == "retry":
             st["retry"] = {"id": item["id"], "text": item["text"], "attempts": 1}
+            if item.get("choices"):
+                st["retry"]["choices"] = item["choices"]
         else:
             ids.add(str(item["id"]))
             st["retry"] = None
@@ -664,8 +670,11 @@ class BridgeApp:
         st["queue"] = queue[1:]
         self.muse_watch.save(st)
 
-    def _post_unsolicited(self, message_id: str, text: str, attempts: int) -> str:
-        """Returns sent, retry (try once more next tick), or drop (do not post again)."""
+    def _post_unsolicited(self, message_id: str, text: str, attempts: int, choices: Any = None) -> str:
+        """Returns sent, retry (try once more next tick), or drop (do not post again).
+
+        글이 다 올라간 뒤에만 선택지 단추 글을 하나 더 올린다. 단추 실패는 다시 하지 않는다.
+        """
         channel = self._muse_dm()
         if not channel:
             return "drop"
@@ -683,7 +692,24 @@ class BridgeApp:
                 return "drop"
             return "retry"
         self._log("relayed_unsolicited", message_id=message_id, channel=channel)
+        self._post_choices(channel, None, choices, source="watch")
         return "sent"
+
+    def _post_choices(self, channel: str, thread_ts: str | None, choices: Any, *, source: str) -> None:
+        """ 선택지 단추 글. 뮤즈 전달 봇이 아니거나 선택지가 없으면 아무것도 안 한다."""
+        if self.muse_choices is None or not choices:
+            return
+        self.muse_choices.post(self.port, channel, thread_ts, choices, self._log, source=source)
+
+    def _take_choices(self) -> list:
+        take = getattr(self.session, "take_choices", None)
+        if not callable(take):
+            return []
+        try:
+            raw = take()
+        except Exception:
+            return []
+        return raw if isinstance(raw, list) else []
 
     def _note_relay_answer_ids(self) -> None:
         """전달이 읽은  글 id 는 올리지 않는 목록에만 둔다. 본 id 커서는 밀지 않는다."""
@@ -814,6 +840,9 @@ class BridgeApp:
         action_id = str(action.get("action_id") or "")
         if self.scheduled_cards is not None and self.scheduled_cards.wants(action_id):
             self.scheduled_cards.on_action(payload, action, self.port, self._log, self._enqueue)
+            return
+        if self.muse_choices is not None and self.muse_choices.wants(action_id):
+            self.muse_choices.on_action(payload, action, self.port, self._log, self._enqueue)
             return
         if not action_id.startswith(approval.ACTION_PREFIX):
             return
@@ -969,6 +998,7 @@ class BridgeApp:
 
     def _deliver(self, job: Job, answer: str, now: float) -> None:
         self._note_relay_answer_ids()
+        choices = self._take_choices()  # 이 답의 선택지 — 다른 길에서는 버린다
         if job.room and self.relay is not None:
             self._deliver_room(job, answer, now)
             return
@@ -992,6 +1022,7 @@ class BridgeApp:
                     pass
             self._fail(job, "post_failed", error=_error_code(exc), posted=posted, total=len(chunks))
             return
+        self._post_choices(job.channel, job.reply_thread_ts, choices, source="relay")
         self._finish(job, DONE, "answered", "answered", now)
 
     def _deliver_room(self, job: Job, answer: str, now: float) -> None:
