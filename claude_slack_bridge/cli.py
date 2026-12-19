@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 APP = "claude-slack-bridge"
 BOT_KEY = "claude"
 TG_MIN = "0.14.26"
