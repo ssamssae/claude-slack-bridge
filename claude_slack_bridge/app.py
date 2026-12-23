@@ -124,17 +124,21 @@ class SlackSdkPort(SlackPort):
         self.client = client
         self._infos: dict[str, dict] = {}
 
-    def post(self, channel: str, text: str, thread_ts: str | None) -> str:
-        kwargs: dict[str, Any] = {"channel": channel, "text": text}
+    def _post(self, message: dict[str, Any], thread_ts: str | None) -> str:
+        """Every new message goes out here.
+
+        Slack fetches links in a message to build a preview, even if nobody clicks. A hidden instruction
+        could make the AI put a secret into such a link, so the two unfurl options stay off.
+        """
         if thread_ts:
-            kwargs["thread_ts"] = thread_ts
-        return self.client.chat_postMessage(**kwargs)["ts"]
+            message = {**message, "thread_ts": thread_ts}
+        return self.client.chat_postMessage(**message, unfurl_links=False, unfurl_media=False)["ts"]
+
+    def post(self, channel: str, text: str, thread_ts: str | None) -> str:
+        return self._post({"channel": channel, "text": text}, thread_ts)
 
     def post_blocks(self, channel: str, text: str, blocks: list[dict], thread_ts: str | None) -> str:
-        kwargs: dict[str, Any] = {"channel": channel, "text": text, "blocks": blocks}
-        if thread_ts:
-            kwargs["thread_ts"] = thread_ts
-        return self.client.chat_postMessage(**kwargs)["ts"]
+        return self._post({"channel": channel, "text": text, "blocks": blocks}, thread_ts)
 
     def update(self, channel: str, ts: str, text: str, blocks: list[dict]) -> None:
         self.client.chat_update(channel=channel, ts=ts, text=text, blocks=blocks)
