@@ -1,5 +1,7 @@
 # claude-slack-bridge
 
+> **합친 판이 나왔어요:** 텔레그램·슬랙·디스코드와 여러 AI를 한 프로그램에서 쓰는 [통합 브릿지](https://github.com/ssamssae/unified-bridge)를 공개했어요. 이 브릿지는 그대로 쓸 수 있어요.
+
 슬랙 1:1로 보낸 말이 이 컴퓨터의 Claude Code 창에 들어갑니다.
 Claude Code의 답이 그 1:1로 돌아옵니다.
 Claude Code가 질문을 띄우면 슬랙에 단추가 생깁니다.

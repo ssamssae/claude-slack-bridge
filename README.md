@@ -1,5 +1,7 @@
 # claude-slack-bridge
 
+> **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
+
 A Slack direct message is typed into the Claude Code window on this computer.
 Claude Code's answer comes back to that direct message.
 When Claude Code asks a question, Slack shows buttons for the choices.
