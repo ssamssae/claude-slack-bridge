@@ -9,22 +9,26 @@ shared between threads.
 """
 from __future__ import annotations
 
+from .words import say
+
 import datetime as dt
 import json
 import os
 import queue
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from .session_turn_state import meeting_turn_hold, read_tail_records  # scripts/ 가 sys.path 에 있다
 
 from . import approval
 from .approval_press import ApprovalPresser, load_vibe
 from .config import SlackConfig
+from .media import FILES_BASE, NOTICES, FileFetcher, FileNotReceived, Received, prompt_lines
 from .mirror import (MIRROR_OFF_PATH, STALE_SECONDS, TranscriptMirror, _read_json, _write_json, load_owner_dm,
                      save_owner_dm)
-from .session import SessionUnbound, SlackSession, TurnFailed
+from .session import InjectBlocked, SessionUnbound, SlackSession, TurnFailed
 from .state import Job, JobQueue, MuseWatchState, Outbox, SeenStore, job_from_trigger
 from .text import prompt_header, redact, session_context, split_message
 from .trigger import judge
@@ -45,15 +49,40 @@ DEAD_SESSION_SECONDS = 120.0
 _TURN_OPEN_STATES = ("generating", "compacting", "question", "approval_wait")
 # 넣은 일이 있는 동안 busy() 가 예외를 내면 이 상태로 본다.
 BUSY_ERROR = "busy_error"
-QUESTION_NOTICE = "승인 카드가 떠 있어요. 1:1 카드 글이나 텔레그램에서 눌러 주세요."  # 단추 켜짐
-QUESTION_NOTICE_OFF = "승인 카드가 떠 있어요. 텔레그램에서 눌러 주세요."  # 단추 꺼짐
+QUESTION_NOTICE = say("클로드가 답을 기다려요. 단추가 보이면 누르고, 안 보이면 클로드 창에서 답해 주세요.",
+    "Claude Code is waiting for your answer. Press a button if you see one, or answer in the Claude Code window.")  # 단추 켜짐
+QUESTION_NOTICE_OFF = say("클로드가 답을 기다려요. 클로드 창에서 답해 주세요.",
+    "Claude Code is waiting for your answer. Answer in the Claude Code window.")  # 단추 꺼짐
+PERMISSION_NOTICE = say("클로드가 해도 되는지 묻고 있어요. 클로드 창에서 답해 주세요.",
+    "Claude Code is asking for permission. Answer in the Claude Code window.")  # 도구를 써도 되는지 묻는 창
+# 글이 답 없이 닫힐 때 올릴 안내. 안쪽은 ⚠️ 반응만 단다. 공개판은 내보낼 때 채운다(slack-bridge-oss-export.sh).
+FAIL_NOTICES: dict[str, str] = {
+    "answer_not_found": say("답을 찾지 못했어요. 클로드 창을 봐 주세요.",
+                            "The answer was not found. Look at the Claude Code window."),
+    "session_unavailable": say("클로드 창이 없어서 넣지 못했어요. tmux 세션 claude 를 켠 뒤 다시 보내 주세요.",
+                               "There is no Claude Code window. Start the tmux session claude, then send it again."),
+}
 _KST = dt.timezone(dt.timedelta(hours=9))  # zoneinfo 는 tzdata 없는 호스트에서 터진다
 # 세션 기록을 못 찾아 본 창에 넣지 못한 글의 스레드에 남기는 한 줄(설계 §7.2).
-UNBOUND_NOTICE = "지금 본 창에 넣을 수 없어요."
+UNBOUND_NOTICE = say("지금 클로드 창에 넣을 수 없어요. 클로드 창을 다시 켠 뒤 보내 주세요.",
+    "This could not be typed into the Claude Code window. Restart Claude Code, then send it again.")
+# 붙여 넣는 순간 질문·허가 창이 떠서 보내지 못한 글의 스레드에 남기는 한 줄.
+BLOCKED_NOTICE = say("클로드 창에 질문이 떠서 이 글을 보내지 못했어요. 그 질문에 답한 뒤 다시 보내 주세요.",
+    "Claude Code opened a question, so this was not sent. Answer it, then send your message again.")
 _EVENT_TYPES = ("app_mention", "message")
 # 답 조각을 다 못 올렸을 때 스레드에 남기는 한 줄 (검수 3번).
-PARTIAL_NOTICE = "⚠️ 답 {total}조각 중 {posted}조각만 올렸습니다. 나머지는 올리지 못했습니다."
+PARTIAL_NOTICE = say("⚠️ 답 {total}조각 중 {posted}조각만 올렸습니다. 나머지는 올리지 못했습니다.",
+    "⚠️ Only {posted} of {total} parts of the answer were posted.")
 _FORBIDDEN_LOG_FIELDS = ("text", "body")
+# 슬랙 1:1 글 밑의 「작업 중」 표시. 이 환경 변수를 0 으로 주면 끈다. 기본은 켬.
+TYPING_ENV = "SLACK_BRIDGE_TYPING"
+PERMISSION_TICKS = 3  # 화면이 잠깐 그렇게 보인 것은 세지 않는다(틱 0.5초)
+TYPING_REFRESH_SECONDS = 60.0  # 슬랙은 2분이 지나면 표시를 스스로 지운다. 그 전에 다시 켠다
+TYPING_TIMEOUT = 5  # 이 호출이 늦어도 답 읽기를 오래 붙잡지 않는다
+# 슬랙은 이 말 대신 「(앱 이름) 앱이 작업 중」을 보여 준다. 비어 있지 않기만 하면 된다.
+TYPING_WORDS = {"ko": "작업 중", "en": "Working"}
+# 사람의 답을 기다리는 동안은 일하는 중이 아니다.
+_ASKING_STATES = ("question", "approval_wait")
 # 슬랙 1:1 일 중 이 브릿지가 답을 그 글에 올리거나 이미 올린 상태. 거울은 이 일들의 최종 답을 다시 올리지
 # 않는다 — answered 를 빼면 브릿지가 먼저 답을 올린 뒤 거울이 같은 기록을 읽어 두 번 올린다.
 # failed(재시작으로 잃은 일 lost_on_restart·멈춤)는 빠진다: 그 답은 거울이 1:1 에 올린다(Review Focus 3).
@@ -65,6 +94,10 @@ def default_tee_path() -> Path:
     """버스 1:1 사본 파일 — side_channel.slack_tee_path 와 같은 자리(MESH_SLACK_TEE_PATH 우선)."""
     override = os.environ.get("MESH_SLACK_TEE_PATH") or ""
     return Path(override) if override else Path.home() / ".config/claude-slack-bridge" / "slack-dm-tee.jsonl"
+
+
+def typing_enabled(environ: Mapping[str, str]) -> bool:
+    return environ.get(TYPING_ENV, "").strip().lower() not in ("0", "off", "false", "no")
 
 
 # ── 기록 ────────────────────────────────────────────────────────────────────
@@ -109,12 +142,18 @@ class SlackPort(Protocol):
     def channel_name(self, channel: str) -> str: ...
     def is_private(self, channel: str) -> bool: ...
     def find_channel(self, name: str) -> str | None: ...
+    def set_status(self, channel: str, thread_ts: str, status: str) -> None: ...
+    def receive_files(self, shared: list[dict], folder: Path, number: str) -> list[Received]: ...
 
 
 class SlackSdkPort(SlackPort):
     """SlackPort over ``slack_sdk.WebClient`` (bot token)."""
 
-    def __init__(self, bot_token: str, client: Any = None) -> None:
+    def __init__(self, bot_token: str, client: Any = None, files_base: str = FILES_BASE,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        self._bot_token = bot_token
+        self._status_client = client
+        self._files = FileFetcher(bot_token, files_base, sleep)
         if client is None:
             from slack_sdk import WebClient
             from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
@@ -125,10 +164,10 @@ class SlackSdkPort(SlackPort):
         self._infos: dict[str, dict] = {}
 
     def _post(self, message: dict[str, Any], thread_ts: str | None) -> str:
-        """Every new message goes out here.
+        """새 글은 모두 여기로 나간다.
 
-        Slack fetches links in a message to build a preview, even if nobody clicks. A hidden instruction
-        could make the AI put a secret into such a link, so the two unfurl options stay off.
+        unfurl 두 칸 = 글 속 주소를 슬랙 서버가 미리보기로 열지 않게 한다. 숨은 글에 속은 AI 가
+        비밀을 넣은 주소를 적으면, 아무도 누르지 않아도 새어 나간다.
         """
         if thread_ts:
             message = {**message, "thread_ts": thread_ts}
@@ -192,6 +231,17 @@ class SlackSdkPort(SlackPort):
         # 실패하면 예외 그대로 — 부르는 쪽이 그 글을 버린다(groups:read 가 없어 비공개는 못 읽는다).
         return bool(self._info(channel).get("is_private"))
 
+    def set_status(self, channel: str, thread_ts: str, status: str) -> None:
+        """글 밑에 「작업 중」을 켠다. 빈 글이면 끈다. 새 글이 아니라서 알림이 울리지 않는다."""
+        if self._status_client is None:
+            from slack_sdk import WebClient
+            # 답을 올리는 클라이언트는 429 때 쉬었다 다시 보낸다. 표시는 그럴 값어치가 없다 — 한 번만 해 본다.
+            self._status_client = WebClient(token=self._bot_token, timeout=TYPING_TIMEOUT, retry_handlers=[])
+        self._status_client.assistant_threads_setStatus(channel_id=channel, thread_ts=thread_ts, status=status)
+
+    def receive_files(self, shared: list[dict], folder: Path, number: str) -> list[Received]:
+        return self._files.receive(shared, folder, number)
+
 
 # ── 본 루프 ─────────────────────────────────────────────────────────────────
 class BridgeApp:
@@ -202,7 +252,8 @@ class BridgeApp:
                  meeting_guard: Callable[[float], bool] | None = None,
                  relay: MeetingRoomRelay | None = None,
                  muse_meeting: MuseMeetingWorker | None = None,
-                 presser: Any = None, scheduled_cards: Any = None, muse_choices: Any = None) -> None:
+                 presser: Any = None, scheduled_cards: Any = None, muse_choices: Any = None,
+                 lang: str = "ko") -> None:
         self.cfg = cfg
         self.bot = cfg.bots[bot_key]
         self.bot_user_id = bot_user_id
@@ -224,12 +275,19 @@ class BridgeApp:
         self._waiting: set[str] = set()  # ⏳ 를 단 줄 선 일의 key
         # ⏳ 는 본 창(SlackSession) 입구에만 단다 — (뮤즈 전달)는 지금 동작 그대로 둔다(설계 §3).
         self._marks_waiting = isinstance(session, SlackSession) if main_window is None else main_window
+        # 「작업 중」 표시와 파일 받기도 본 창 입구만. lang 은 그 둘의 안내 말이다.
+        self._lang = lang
+        self._typing = self._marks_waiting and typing_enabled(os.environ)
+        self._working: tuple[str, str] | None = None  # 「작업 중」을 켜 둔 (방, 글)
+        self._working_until = 0.0  # 이 시각까지 다시 켜지 않는다
+        self._typing_error: str | None = None
         # 회의 차례 보호: 본 창 입구만 — 회의 답을 낸 직후 60초는 줄 선 일을 넣지 않는다.
         # 기본 guard 는 본 창(SlackSession) 묶인 기록만 읽는다. 그 밖 세션은 guard 가 없다(항상 False).
         if meeting_guard is None and self._marks_waiting and isinstance(session, SlackSession):
             meeting_guard = self._default_meeting_guard
         self._meeting_guard = meeting_guard
         self._meeting_held: set[str] = set()
+        self._inject_blocked: set[str] = set()  # 창에 막힌 일을 로그에 한 번만 적는다
         # 회의실 중계(2단계): 본 창 입구만.  같은 중계 봇·뮤즈 전달은 만들지 않는다.
         # 모듈이 없으면(공개판) 중계만 끄고 1:1 은 그대로 둔다. 로그는 여기서 한 번.
         if relay is None and self._marks_waiting and not self.bot.relay:
@@ -246,6 +304,8 @@ class BridgeApp:
             # 본 창(클로드) 세션일 때만 거울을 켠다 — (뮤즈 전달)는 본 창이 없다.
             mirror = TranscriptMirror(self.state_dir / "mirror.json", session.clb, clock=clock)
         self.mirror = mirror
+        self._open_question_error: str | None = None
+        self._permission_ticks = 0  # 허락을 묻는 창이 이어진 틱 수
         # 승인 카드 저장·누르기: 거울이 있을 때만(본 창이 있는 봇). 누르기 도구를 못 읽으면 단추를 달지 않는다.
         self.cards = approval.ApprovalCards(self.state_dir / "approval_cards.json", clock=clock)
         if presser is None and mirror is not None and isinstance(session, SlackSession):
@@ -329,10 +389,13 @@ class BridgeApp:
         if event.get("type") not in _EVENT_TYPES:
             return
         # 판정이 어차피 버리는 글(봇·편집·남의 글)에는 슬랙 API 를 부르지 않는다.
-        if event.get("subtype") or event.get("bot_id"):
+        shared = self._shared_files(event)
+        if (event.get("subtype") and not shared) or event.get("bot_id"):
             return
         if event.get("user") not in self.cfg.allowed_user_ids:
             return
+        if shared:
+            event = {name: value for name, value in event.items() if name != "subtype"}  # 아래 판정은 보통 글로 본다
         self._learn_owner_dm(event)
         if self.relay is not None and self.relay.wants_slack_event(event):
             self.relay.on_slack_event(event)
@@ -349,7 +412,33 @@ class BridgeApp:
         if not self.seen.first_time(f"{trigger.channel}:{trigger.ts}", now):
             self._log("duplicate", channel=trigger.channel, ts=trigger.ts, reason=trigger.reason)
             return
+        if shared:
+            lines = self._receive_files(trigger.channel, trigger.ts, shared)
+            if not lines:
+                return
+            trigger = replace(trigger, text="\n".join(([trigger.text] if trigger.text.strip() else []) + lines))
         self._enqueue(job_from_trigger(trigger, now), now)
+
+    def _shared_files(self, event: dict) -> list[dict]:
+        """본 창 1:1 글에 붙은 파일. 다른 길로 답하는 봇과 채널 글은 받지 않는다."""
+        if not self._marks_waiting or event.get("type") != "message" or event.get("channel_type") != "im":
+            return []
+        subtype, files = event.get("subtype"), event.get("files")
+        if subtype not in (None, "file_share"):
+            return []
+        shared = [item for item in files if isinstance(item, dict)] if isinstance(files, list) else []
+        return shared or ([{}] if subtype else [])  # 파일 글인데 칸이 비었으면 못 받았다고 알린다
+
+    def _receive_files(self, channel: str, ts: str, shared: list[dict]) -> list[str]:
+        """받은 파일을 가리키는 줄. 못 받았으면 1:1 에 까닭을 알리고 빈 목록 — 글만 따로 넘기지 않는다."""
+        try:
+            files = self.port.receive_files(shared, self.state_dir / "files", ts)
+        except FileNotReceived as exc:
+            self._log("files_not_received", channel=channel, ts=ts, count=len(shared), reason=exc.why)
+            self.port.post(channel, NOTICES[self._lang][exc.why], None)
+            return []
+        self._log("files_received", channel=channel, ts=ts, kinds=[item.kind for item in files])
+        return prompt_lines(files)
 
     def _enqueue(self, job: Job, now: float) -> bool:
         if not self.queue.enqueue(job):
@@ -397,9 +486,11 @@ class BridgeApp:
         self._note_state(state)
         self._track_unavailable(state, now)
         if state == "question":
+            self._post_open_question()
             self._handle_question(active)
         else:
             self._question_read_error = None  # 다음 질문 창의 첫 읽기 실패는 다시 적는다
+        self._notice_permission(active, state)
         if state != "idle":
             self._mark_waiting()
         if active is not None:
@@ -414,6 +505,7 @@ class BridgeApp:
                 self._stuck_since = None
                 self._deliver(active, answer, now)
                 return
+            self._show_working(active, state, now)
             self._watch_stuck(active, state, now)
             return
         # 회의 차례: 한가하면 줄 선 슬랙 일보다 먼저 맡는다(설계 §7.5). 넣은 때부터 전달이 끝날 때까지
@@ -531,6 +623,18 @@ class BridgeApp:
         except SessionUnbound as exc:
             # 본 창은 끄지도 다시 띄우지도 않는다 — 이 글만 안내 한 줄 + ⚠️.
             self._post_notice(job, UNBOUND_NOTICE)
+            self._fail(job, "inject_failed", error=_error_code(exc))
+            return
+        except InjectBlocked as exc:
+            # 넣는 순간 질문·허가 창이 떴다. 아직 안 붙였으면 줄에 그대로 두고 창이 닫힌 뒤
+            # 다시 넣는다. 붙인 뒤면 글이 입력줄에 남았을 수 있어 스스로 다시 넣지 않고 알린다.
+            if not exc.pasted:
+                self._mark_waiting()
+                if job.key not in self._inject_blocked:
+                    self._inject_blocked.add(job.key)
+                    self._log("inject_blocked", status="queued")
+                return
+            self._post_notice(job, BLOCKED_NOTICE)
             self._fail(job, "inject_failed", error=_error_code(exc))
             return
         except Exception as exc:
@@ -1076,6 +1180,30 @@ class BridgeApp:
         except Exception as exc:
             self._log("post_failed", channel=job.channel, ts=job.ts, error=_error_code(exc))
 
+    def _notice_permission(self, active: Job | None, state: str) -> None:
+        """허락을 묻는 창은 단추로 안 뜬다. 말하지 않으면 왜 답이 없는지 슬랙에서는 모른다. 창마다 한 번."""
+        self._permission_ticks = self._permission_ticks + 1 if state == "approval_wait" else 0
+        if active is not None and self._permission_ticks == PERMISSION_TICKS:
+            self._post_notice(active, PERMISSION_NOTICE)
+
+    def _post_open_question(self) -> None:
+        """질문 창이 떠 있는 동안 카드를 올린다. 기록에는 답한 뒤에야 나타나서 거울만으로는 늦다."""
+        read = getattr(self.session, "open_question", None)
+        if self.mirror is None or not self._owner_dm or read is None:
+            return
+        try:
+            found = read()
+            post = self.mirror.open_question(*found) if found else None
+            if post is not None and self.outbox.claim(post.key):
+                self._post_card(post)
+        except Exception as exc:  # 카드 실패가 틱을 끝내면 답 올리기가 멈춘다
+            code = _error_code(exc)
+            if code != self._open_question_error:
+                self._log("open_question_failed", error=code)
+            self._open_question_error = code
+            return
+        self._open_question_error = None
+
     def _handle_question(self, active: Job | None) -> None:
         """While our injected job waits on a question window, post QUESTION_NOTICE once per job and signature.
 
@@ -1105,6 +1233,34 @@ class BridgeApp:
             self._log("question_read_failed", status="question", error=code)
             self._question_read_error = code
 
+    # ── 「작업 중」 표시 ─────────────────────────────────────────────────
+    def _show_working(self, job: Job, state: str, now: float) -> None:
+        """넣은 1:1 글 밑에 「작업 중」을 켠다. 답·질문 창을 기다리는 동안은 끈다."""
+        if not self._typing or job.asked_ts is None:
+            return
+        if state in _ASKING_STATES:
+            self._hide_working()
+            return
+        if self._working is not None and now < self._working_until:
+            return
+        self._working, self._working_until = (job.channel, job.asked_ts), now + TYPING_REFRESH_SECONDS
+        self._set_status(self._working, TYPING_WORDS[self._lang])
+
+    def _hide_working(self) -> None:
+        """슬랙은 1:1 에 답을 올려도 표시를 지우지 않는다. 못 지우면 2분 뒤에 스스로 사라진다."""
+        target, self._working = self._working, None
+        if target is not None:
+            self._set_status(target, "")
+
+    def _set_status(self, target: tuple[str, str], status: str) -> None:
+        try:
+            self.port.set_status(*target, status)
+        except Exception as exc:  # 「작업 중」 실패는 기록만 한다
+            code = _error_code(exc)
+            if code != self._typing_error:  # 같은 오류가 이어지면 다시 적지 않는다
+                self._log("typing_failed", error=code)
+            self._typing_error = code
+
     # ── 상태·반응 ───────────────────────────────────────────────────────
     def _elapsed_ms(self, job: Job, now: float) -> int:
         return int((now - job.enqueued_at) * 1000)
@@ -1119,8 +1275,11 @@ class BridgeApp:
         self.queue.update(job.key, status="failed")
         self._swap(job, WARN)
         self._log(event, channel=job.channel, ts=job.ts, status="failed", **fields)
+        if event in FAIL_NOTICES:
+            self._post_notice(job, FAIL_NOTICES[event])
 
     def _swap(self, job: Job, reaction: str) -> None:
+        self._hide_working()  # 답·실패 어느 쪽으로 닫혀도 끈다
         self._drop_wait(job)  # 줄에서 닫힌 글(세션 죽음 등)에 ⏳ 를 남기지 않는다
         self._unreact(job, EYES)
         self._react(job, reaction)

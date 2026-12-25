@@ -169,6 +169,8 @@ class Job:
     room: str | None = None
     source: str | None = None
     tg_message_id: int | None = None
+    # 「작업 중」을 켤 자리: 사람이 1:1 에 보낸 글, 스레드 안이면 그 스레드. 그 밖의 일·옛 줄은 None.
+    asked_ts: str | None = None
 
 
 def job_from_trigger(t: Trigger, now: float) -> Job:
@@ -180,6 +182,7 @@ def job_from_trigger(t: Trigger, now: float) -> Job:
         text=t.text,
         reason=t.reason,
         enqueued_at=now,
+        asked_ts=(t.thread_ts or t.ts) if t.is_dm else None,
     )
 
 

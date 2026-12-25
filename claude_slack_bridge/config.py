@@ -8,8 +8,6 @@ from pathlib import Path
 
 # 가 먼저 남긴 말을 읽는 간격(초). 봇 설정의 muse_watch_seconds 가 있으면 그 값.
 MUSE_WATCH_SECONDS = 600
-# 사용자 ↔  봇 1:1 (12/13 00:39 DM 호출이 이 방, 브릿지 기록 실측).
-# bots.json 은 이번 허용 경로 밖이라, 칸이 없으면 (relay=muse)만 이 값을 쓴다.
 
 
 @dataclass(frozen=True)

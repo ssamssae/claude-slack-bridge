@@ -14,7 +14,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from claude_slack_bridge import __version__, card_press
+from claude_slack_bridge import __version__, card_press, cli
 from claude_slack_bridge.approval_press import load_vibe
 from claude_slack_bridge.cli import (
     FAIL_EN,
@@ -41,7 +41,7 @@ def _completed(code: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess([], code, stdout, "")
 
 
-def _response_body(data: dict[str, object]) -> object:
+def _response_body(data: dict[str, object], headers: dict[str, str] | None = None) -> object:
     """Real SlackResponse when slack_sdk is installed. Otherwise a non-dict with get and __getitem__."""
     try:
         from slack_sdk.web.slack_response import SlackResponse
@@ -49,6 +49,7 @@ def _response_body(data: dict[str, object]) -> object:
         class Body:
             def __init__(self, payload: dict[str, object]) -> None:
                 self.data = payload
+                self.headers = headers or {}
 
             def get(self, key: str, default: object = None) -> object:
                 return self.data.get(key, default)
@@ -64,7 +65,7 @@ def _response_body(data: dict[str, object]) -> object:
             api_url="https://slack.example/api",
             req_args={},
             data=data,
-            headers={},
+            headers=headers or {},
             status_code=200,
         )
     if isinstance(body, dict):
@@ -73,7 +74,9 @@ def _response_body(data: dict[str, object]) -> object:
 
 
 class _ResponseWeb:
-    def __init__(self, auth: dict[str, object], opened: dict[str, object]) -> None:
+    def __init__(self, auth: dict[str, object], opened: dict[str, object],
+                 headers: dict[str, str] | None = None) -> None:
+        self.headers = headers
         self.auth_body = auth
         self.open_body = opened
         self.made: list[object] = []
@@ -82,7 +85,7 @@ class _ResponseWeb:
         return self
 
     def auth_test(self) -> object:
-        item = _response_body(self.auth_body)
+        item = _response_body(self.auth_body, self.headers)
         self.made.append(item)
         return item
 
@@ -144,15 +147,15 @@ class PublicPackageTest(unittest.TestCase):
 
     def test_version_matches_package(self) -> None:
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.1.3"', text)
-        self.assertEqual(VERSION, "0.1.3")
-        self.assertEqual(__version__, "0.1.3")
+        self.assertIn('version = "0.2.0"', text)
+        self.assertEqual(VERSION, "0.2.0")
+        self.assertEqual(__version__, "0.2.0")
         buf = io.StringIO()
         with redirect_stdout(buf):
             with self.assertRaises(SystemExit) as caught:
                 main(["--version"])
         self.assertEqual(caught.exception.code, 0)
-        self.assertIn("0.1.3", buf.getvalue())
+        self.assertIn("0.2.0", buf.getvalue())
 
     def test_package_links_to_public_repository(self) -> None:
         # The PyPI page shows these links; without them a reader cannot find the source or issues.
@@ -190,6 +193,7 @@ class PublicPackageTest(unittest.TestCase):
         self.assertIn("im:history", text)
         self.assertIn("chat:write", text)
         self.assertIn("reactions:write", text)
+        self.assertIn("files:read", text)
         for dropped in ("channels:history", "channels:read", "app_mentions:read", "message.channels", "app_mention"):
             self.assertNotIn(dropped, text)
 
@@ -222,6 +226,30 @@ class PublicPackageTest(unittest.TestCase):
         self.assertEqual(secret["bot_user_id"], "U_TEST")
         self.assertEqual(buf.getvalue().strip().splitlines()[-3:], list(NEXT_KO))
         self.assertNotIn("xoxb-test", buf.getvalue())
+
+    def test_setup_again_keeps_saved_values_on_enter(self) -> None:
+        self._write_ready_config()
+        folder = self.home / ".config" / "claude-slack-bridge"
+        before = json.loads((folder / "tokens.json").read_text(encoding="utf-8"))
+        runtime = self._runtime()
+        runtime.getpass = lambda _prompt: ""
+        runtime.ask = lambda _prompt: ""
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["setup"], runtime=runtime), 0)
+        after = json.loads((folder / "tokens.json").read_text(encoding="utf-8"))
+        self.assertEqual((after["bot_token"], after["app_token"]), (before["bot_token"], before["app_token"]))
+        self.assertEqual(json.loads((folder / "config.json").read_text(encoding="utf-8"))["allowed_user_ids"], ["U_TEST"])
+
+    @unittest.skipUnless(importlib.util.find_spec("bridge_setup"), "needs claude-telegram-bridge")
+    def test_setup_registers_both_hooks_once(self) -> None:
+        for _ in range(2):
+            cli._install_hook()
+        self.assertTrue(cli._hook_registered())
+        hooks = json.loads((self.home / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual([len(hooks["SessionStart"]), len(hooks["PreToolUse"])], [1, 1])
+        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "AskUserQuestion")
+        script = Path(hooks["PreToolUse"][0]["hooks"][0]["command"].strip("'\""))
+        self.assertTrue(os.access(script, os.X_OK), script)
 
     def test_setup_rejects_bad_token_without_writing(self) -> None:
         runtime = self._runtime()
@@ -305,6 +333,36 @@ class PublicPackageTest(unittest.TestCase):
         )
         self.assertEqual(pair, ("-t", "=claude:"))
 
+    def test_doctor_reads_the_file_scope_from_slack(self) -> None:
+        self._write_ready_config()
+        for header, line in (
+            ({"x-oauth-scopes": "chat:write,im:history,files:read"}, OK_KO["files"]),
+            ({"X-OAuth-Scopes": "chat:write, files:read"}, OK_KO["files"]),
+            ({"x-oauth-scopes": "chat:write,im:history,remote_files:read"}, FAIL_KO["files"]),
+            ({}, FAIL_KO["files"]),
+        ):
+            with self.subTest(header=header):
+                runtime = self._runtime()
+                runtime.web_client = _ResponseWeb(
+                    {"ok": True, "team_id": "T_TEST", "user_id": "U_TEST"}, {"ok": True}, headers=header)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    main(["doctor", "--lang", "ko"], runtime=runtime)
+                lines = buf.getvalue().splitlines()
+                self.assertIn(OK_KO["auth"], lines)
+                self.assertIn(line, lines)
+        self.assertIn("files:read", FAIL_KO["files"])
+        self.assertIn("files:read", FAIL_EN["files"])
+
+    def test_readmes_say_this_is_the_last_feature_update(self) -> None:
+        korean = (ROOT / "README.ko.md").read_text(encoding="utf-8")
+        english = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("마지막 기능 업데이트입니다. 앞으로의 새 기능은 통합판에 들어갑니다.", korean)
+        self.assertIn("last feature update", english)
+        for text in (korean, english):
+            self.assertIn("SLACK_BRIDGE_TYPING=0", text)
+            self.assertIn("files:read", text)
+
     def test_doctor_hides_socket_errors(self) -> None:
         self._write_ready_config()
         runtime = self._runtime()
@@ -315,7 +373,7 @@ class PublicPackageTest(unittest.TestCase):
         sidecar = self.home / "sidecar.json"
         sidecar.write_text("{}", encoding="utf-8")
         runtime.sidecar_path = lambda: sidecar
-        runtime.version_of = lambda name: "0.14.26" if "telegram" in name else "3.51.0"
+        runtime.version_of = lambda name: "0.14.29" if "telegram" in name else "3.51.0"
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = main(["doctor", "--lang", "en"], runtime=runtime)

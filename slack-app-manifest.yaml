@@ -1,4 +1,4 @@
-# Direct messages and buttons only.
+# Direct messages, buttons, and the photos, files, and voice you send there.
 # Channel history, channel read, and app mentions are omitted.
 # This package does not read or post in channels.
 display_information:
@@ -16,6 +16,7 @@ oauth_config:
   scopes:
     bot:
       - chat:write
+      - files:read
       - im:history
       - reactions:write
 settings:

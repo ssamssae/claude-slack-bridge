@@ -23,6 +23,11 @@ class Trigger:
     reason: str  # mention | dm | name_tag | title_tag | thread_followup
 
 
+def _as_typed(text: str) -> str:
+    """슬랙은 사람이 친 & < > 셋을 바꿔서 보낸다. 되돌리지 않으면 `a && b` 가 `a &amp;&amp; b` 로 들어간다."""
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
 def _mention_ids(text: str) -> set[str]:
     return set(_MENTION_RE.findall(text))
 
@@ -111,4 +116,4 @@ def judge(
 
     if reason is None:
         return None
-    return Trigger(channel, ts, thread_ts, user, text, is_dm, reason)
+    return Trigger(channel, ts, thread_ts, user, _as_typed(text), is_dm, reason)
