@@ -13,8 +13,11 @@ window and never kills or restarts its tmux session.
 """
 from __future__ import annotations
 
+from .words import say
+
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import time
@@ -24,6 +27,8 @@ from types import ModuleType
 from typing import Any, Callable, MutableMapping
 
 from . import session_turn_state  # 열린 턴·막 넣은 표시 공용 판정 — scripts/ 가 sys.path 에 있다
+
+from .text import is_stop_record
 
 DEFAULT_CLB_PATH = Path(__file__).resolve().parents[1] / "claude-telegram-bridge.py"
 CLB_MODULE_NAME = "claude_telegram_bridge_for_slack"
@@ -44,10 +49,11 @@ REQUIRED_CLB_NAMES = (
     "screen_has_question_wait", "screen_has_feedback_dialog", "screen_has_compaction",
     "screen_has_approval_wait", "screen_has_hook_block", "screen_has_active_work",
     "screen_has_usage_limit", "parse_ask_question",
+    "read_askq_sidecar", "askq_settled_in_transcript", "question_title_matches",
     "bridge_nonce", "prompt_sha256", "append_jsonl_locked",
     "ENVELOPE_SIDECAR_SCHEMA", "DEFAULT_ENVELOPE_SIDECAR_TTL_SECONDS",
     "sanitize_text", "collapse_repeated_variation_selectors", "escape_unsafe_slash",
-    "content_text", "record_attachment_nonce", "record_contains_nonce", "is_native_interruption",
+    "content_text", "attachment_body_candidates", "record_attachment_nonce", "record_contains_nonce", "is_native_interruption",
     "inject_marker_path",
     # 입력창이 비었는지(설계 §7.3 ③) — 흐린 자리표시·제안은 사람 초안이 아니다.
     "composer_input_line", "composer_suggestion_text",
@@ -57,7 +63,7 @@ REQUIRED_CLB_NAMES = (
     # 클래스 메서드는 점 이름으로 본다.
     "SessionBinder.resolve", "SessionBinder._resolve_fresh_sidecar_metadata",
     "TmuxClaudeTransport.composer_lock", "TmuxClaudeTransport._clear_composer_unlocked",
-    "TmuxClaudeTransport._paste_prompt_unlocked", "TmuxClaudeTransport.capture_pane",
+    "SubmitBlocked", "TmuxClaudeTransport._paste_prompt_unlocked", "TmuxClaudeTransport.capture_pane",
     "TmuxClaudeTransport.capture_question_pane", "TmuxClaudeTransport.pane_pid",
 )
 
@@ -75,6 +81,22 @@ class SessionUnbound(RuntimeError):
     The main window is not the Slack bridge's own session, so it is never killed or
     restarted to get a fresh entry — only this Slack message fails.
     """
+
+
+class InjectBlocked(RuntimeError):
+    """Raised by inject when a dialog covered the input line, so no submit key was sent.
+
+    ``pasted`` False: nothing reached the window — inject the same job again later. True: the text may
+    still sit in the input line, so the job must not be retried on its own.
+    """
+
+    def __init__(self, reason: str, *, pasted: bool) -> None:
+        super().__init__(reason)
+        self.pasted = pasted
+
+
+INTERRUPTED_NOTICE = say("클로드 창에서 멈췄어요. 이어서 시킬 일을 보내 주세요.",
+    "This was stopped in the Claude Code window. Send what to do next.")
 
 
 class TurnFailed(RuntimeError):
@@ -148,6 +170,15 @@ def make_config(clb: ModuleType, state_dir: Path):
     )
 
 
+_WRAPPED_PASTE_RE = re.compile(r'\s*<pasted_content id="([^"]+)">\r?\n(.*?)\r?\n</pasted_content id="\1">\s*', re.DOTALL)
+
+
+def _same_words(text: str) -> str:
+    """넣은 글과 기록의 글을 견줄 모양. 긴 글을 싸는 껍데기와 빈칸·줄바꿈 차이는 없는 셈 친다."""
+    wrapped = _WRAPPED_PASTE_RE.fullmatch(text)
+    return " ".join((wrapped.group(2) if wrapped else text).split())
+
+
 class SlackSession:
     """One Slack turn at a time: paste a prompt, then read its final answer."""
 
@@ -162,6 +193,11 @@ class SlackSession:
         self._offset = 0
         self._parents: dict[str, str | None] = {}
         self._anchor: str | None = None
+        # 번호표(nonce)를 기록에 싣는 훅이 없을 때 쓴다. 공개 꾸러미에는 그 훅이 없다.
+        self._sent_words = ""
+        self._words_anchor: str | None = None
+        # 창에 막혀 못 넣은 일의 (일 열쇠, nonce). 훅은 글이 같은 첫 봉투를 쓰므로 다시 넣을 때 같은 nonce 를 쓴다.
+        self._blocked: tuple[str, str] | None = None
         # 화면에 진행 중 작업이 안 보이기 시작한 시각. turn_open 의 30초 닫힘 규칙에 넘긴다.
         self._screen_idle_since: float | None = None
 
@@ -286,7 +322,8 @@ class SlackSession:
                 raise SessionUnbound(str(exc)) from exc
             raise
         transcript = Path(binding.transcript_path)
-        nonce = clb.bridge_nonce()
+        nonce = self._blocked[1] if self._blocked and self._blocked[0] == job_key else clb.bridge_nonce()
+        self._blocked = None
         now = self.clock()
         clb.append_jsonl_locked(self.config.envelope_sidecar_path, {
             "schema": clb.ENVELOPE_SIDECAR_SCHEMA,
@@ -305,14 +342,21 @@ class SlackSession:
                 start = transcript.stat().st_size
             except FileNotFoundError:
                 start = 0  # 새 세션: 이 말이 제출돼야 기록 파일이 생긴다 — 처음부터 읽는다
-            # interrupt=False: Escape 없이 입력줄만 비운다 — 진행 중 턴을 끊지 않는다.
-            self.transport._clear_composer_unlocked(interrupt=False)
-            self.transport._paste_prompt_unlocked(visible)
+            try:
+                self.transport._require_composer_unlocked()  # 창이 떠 있으면 지우기 키도 보내지 않는다
+                # interrupt=False: Escape 없이 입력줄만 비운다 — 진행 중 턴을 끊지 않는다.
+                self.transport._clear_composer_unlocked(interrupt=False)
+                self.transport._paste_prompt_unlocked(visible)
+            except clb.SubmitBlocked as exc:
+                self._blocked = (job_key, nonce)
+                raise InjectBlocked(exc.reason, pasted=exc.pasted) from exc
         self.active_nonce = nonce
         self._transcript = transcript
         self._offset = start
         self._parents = {}
         self._anchor = None
+        self._sent_words = _same_words(visible)
+        self._words_anchor = None
         return nonce
 
     # ── 답 읽기 ──────────────────────────────────────────────────────────
@@ -338,9 +382,9 @@ class SlackSession:
                 continue
             parent = self._remember(record)
             if self._is_own_interruption(record, parent):
-                # 질문 창 Escape·사람 중단 — 이 턴은 답 없이 끝났다.
+                # 질문·허가 창의 「No」나 Escape. 답이 올 일이 없으므로 바로 알린다 — 전에는 2분을 기다려 뒷글이 막혔다.
                 self.abandon_turn()
-                return None
+                raise TurnFailed("interrupted", INTERRUPTED_NOTICE)
             answer = self._own_answer(record, parent)
             if answer is not None:
                 self.abandon_turn()
@@ -360,11 +404,23 @@ class SlackSession:
                 found = self.clb.record_contains_nonce(record) or self.clb.record_attachment_nonce(record)
                 if found == self.active_nonce:
                     self._anchor = uuid
+                elif found is None and self._words_anchor is None and self._holds_sent_words(record):
+                    self._words_anchor = uuid
         return parent
+
+    def _holds_sent_words(self, record: dict[str, Any]) -> bool:
+        """내가 넣은 글 그대로인 기록인가. 일하는 중에 넣은 글은 attachment(queued_command)로 남는다."""
+        if record.get("isMeta") or not self._sent_words:
+            return False
+        if record.get("type") == "user":
+            texts = [self.clb.content_text((record.get("message") or {}).get("content"))]
+        else:
+            texts = self.clb.attachment_body_candidates(record.get("attachment"))
+        return any(_same_words(text) == self._sent_words for text in texts)
 
     def _is_own_interruption(self, record: dict[str, Any], parent: str | None) -> bool:
         # 텔레그램처럼 내 턴 사슬 안의 중단만 본다 — 다른 턴의 중단이 내 턴을 버리지 않게.
-        return self.clb.is_native_interruption(record) and self._reaches_anchor(parent)
+        return (self.clb.is_native_interruption(record) or is_stop_record(record)) and self._reaches_anchor(parent)
 
     def _own_answer(self, record: dict[str, Any], parent: str | None) -> str | None:
         clb = self.clb
@@ -381,9 +437,10 @@ class SlackSession:
         return text if text.strip() else None
 
     def _reaches_anchor(self, node: str | None) -> bool:
+        anchor = self._anchor or self._words_anchor  # 번호표가 먼저다
         seen: set[str] = set()
         while node and node not in seen:
-            if node == self._anchor:
+            if node == anchor:
                 return True
             seen.add(node)
             node = self._parents.get(node)
@@ -396,6 +453,8 @@ class SlackSession:
         self._offset = 0
         self._parents = {}
         self._anchor = None
+        self._sent_words = ""
+        self._words_anchor = None
 
     # ── 질문 창 ──────────────────────────────────────────────────────────
     # 읽기만 한다. 질문 창·승인 카드는 텔레그램 브릿지와 사용자 몫이라 닫거나 Escape 를 보내지 않는다
@@ -404,3 +463,18 @@ class SlackSession:
         # fresh=False: 작은 화면이 그대로면 직전에 늘려 읽은 화면을 다시 쓴다(텔레그램 감시와 같은 방식).
         # 질문 창이 떠 있는 동안 0.5초마다 본 창 높이를 바꾸면 텔레그램 브릿지의 카드 읽기를 흔든다.
         return self.clb.parse_ask_question(self.transport.capture_question_pane(fresh=False))
+
+    def open_question(self) -> tuple[str, list] | None:
+        """지금 떠 있는 질문의 (tool_use_id, 질문 원본). 클로드 코드는 질문을 답한 뒤에야 기록에 쓴다.
+
+        질문이 뜨는 순간 PreToolUse 훅(claude-askq-sidecar.sh)이 남긴 원본을 읽는다. 앞서 답한 질문의 원본일 수
+        있으므로 기록에 답이 없고 화면의 제목과 맞을 때만 돌려준다.
+        """
+        binding = self._resolve_binding()
+        saved = self.clb.read_askq_sidecar(getattr(binding, "session_id", None))
+        if not saved or self.clb.askq_settled_in_transcript(binding.transcript_path, saved["tool_id"])[0]:
+            return None
+        title = (self.question() or {}).get("title", "")
+        if not self.clb.question_title_matches(saved["questions"][0].get("question", ""), title):
+            return None
+        return saved["tool_id"], saved["questions"]

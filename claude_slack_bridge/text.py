@@ -1,6 +1,8 @@
 """슬랙 브릿지 글 다듬기: 나누기·머리 줄·세션 안내·토큰 가리기."""
 from __future__ import annotations
 
+from .words import say
+
 import re
 
 MEETING_PROMPT_HEADER_RE = re.compile('^\\[회의실 · (?P<source>텔레그램|슬랙) · (?P<ref>[0-9.]+)\\]$')
@@ -61,7 +63,7 @@ def split_message(text: str, limit: int = 3500) -> list[str]:
 
 
 def prompt_header(channel_name: str, ts: str) -> str:
-    return f"[슬랙 · {channel_name} · {ts}]"
+    return f"[{say('슬랙', 'Slack')} · {channel_name} · {ts}]"
 
 
 ROOM_SOURCES = {"telegram": "텔레그램", "slack": "슬랙"}
@@ -90,6 +92,20 @@ def session_context(channel_name: str, is_dm: bool) -> str:
         "마지막 답 글은 브릿지가 슬랙에 올린다. 슬랙에 직접 올리지 마라.\n"
         "승인이 필요하면 평소처럼 질문 카드를 써라. 카드는 슬랙 1:1에 단추로 뜬다.\n"
     )
+
+
+_STOP_TEXTS = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
+
+
+def is_stop_record(record: dict) -> bool:
+    """클로드 창에서 멈춘 기록인가. 도구를 쓰다가, 또는 허가 창에서 「No」로 멈추면 interruptedMessageId 가 없다
+    (2.1.332~2.1.358 실측 87건). 사람이 친 글은 content 가 글자이고, 이 기록은 늘 글 조각 하나다."""
+    if record.get("type") != "user" or record.get("isSidechain") or record.get("isMeta"):
+        return False
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and str(content[0].get("text") or "").strip() in _STOP_TEXTS)
 
 
 def redact(s: str) -> str:

@@ -10,13 +10,16 @@ import stat
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.1.3"
+from .words import system_lang
+
+VERSION = "0.2.0"
 APP = "claude-slack-bridge"
 BOT_KEY = "claude"
-TG_MIN = "0.14.26"
+TG_MIN = "0.14.29"
 SDK_MIN = "3.51"
 SESSION_FRESH_SECONDS = 24 * 3600
 CLAUDE_MARKERS = ("Claude Code", "Welcome to Claude", "❯")
@@ -27,13 +30,14 @@ FAIL_KO = {
     "perms": "❌ 설정 폴더 권한은 0700, 설정 파일과 토큰 파일 권한은 0600이어야 합니다. 고치기: chmod 700 ~/.config/claude-slack-bridge && chmod 600 ~/.config/claude-slack-bridge/config.json ~/.config/claude-slack-bridge/tokens.json",
     "token": "❌ 토큰 꼴이 아닙니다. 고치기: claude-slack-bridge setup",
     "auth": "❌ 슬랙 인증에 실패했습니다. 고치기: claude-slack-bridge setup",
+    "files": "❌ 사진·파일·음성을 받는 권한(files:read)이 없습니다. 글은 그대로 됩니다. 고치기: api.slack.com/apps → 내 앱 → OAuth & Permissions → Bot Token Scopes에 files:read를 넣고 같은 화면의 Reinstall to를 누르세요",
     "socket": "❌ 소켓 모드 연결을 열지 못했습니다. 고치기: 앱 토큰에 connections:write 권한을 넣고 claude-slack-bridge setup",
     "tmux": "❌ tmux가 없습니다. 고치기: tmux를 설치하세요",
     "session": "❌ tmux 세션 claude가 없습니다. 고치기: tmux new -s claude",
     "screen": "❌ 그 창에 Claude Code 화면이 없습니다. 고치기: 그 세션 안에서 claude를 실행하세요",
-    "hook": "❌ SessionStart 훅이 등록되지 않았습니다. 고치기: claude-slack-bridge setup",
+    "hook": "❌ Claude Code 훅(세션·질문)이 등록되지 않았습니다. 고치기: claude-slack-bridge setup",
     "sidecar": "❌ 세션 파일이 최근 24시간 안에 갱신되지 않았습니다. 고치기: tmux 세션에서 claude를 다시 시작하세요",
-    "telegram": "❌ claude-telegram-bridge 버전이 0.14.26 이상이 아닙니다. 고치기: pip install 'claude-telegram-bridge>=0.14.26'",
+    "telegram": "❌ claude-telegram-bridge 버전이 0.14.29 이상이 아닙니다. 고치기: pip install 'claude-telegram-bridge>=0.14.29'",
     "slack_sdk": "❌ slack_sdk 버전이 3.51 이상이 아닙니다. 고치기: pip install 'slack_sdk>=3.51,<4'",
 }
 FAIL_EN = {
@@ -41,13 +45,14 @@ FAIL_EN = {
     "perms": "❌ The config directory must be mode 0700, and the config and token files must be mode 0600. Fix: chmod 700 ~/.config/claude-slack-bridge && chmod 600 ~/.config/claude-slack-bridge/config.json ~/.config/claude-slack-bridge/tokens.json",
     "token": "❌ Token shape is wrong. Fix: claude-slack-bridge setup",
     "auth": "❌ Slack auth.test failed. Fix: claude-slack-bridge setup",
+    "files": "❌ The Slack app has no files:read scope, so photos, files, and voice cannot be received. Text still works. Fix: open api.slack.com/apps → your app → OAuth & Permissions → Bot Token Scopes, add files:read, and press Reinstall to on the same page",
     "socket": "❌ Could not open a Socket Mode connection. Fix: create an app token with connections:write and run claude-slack-bridge setup",
     "tmux": "❌ tmux is not installed. Fix: install tmux",
     "session": "❌ tmux session claude is missing. Fix: tmux new -s claude",
     "screen": "❌ That window is not a Claude Code screen. Fix: run claude inside that session",
-    "hook": "❌ SessionStart hook is not registered. Fix: claude-slack-bridge setup",
+    "hook": "❌ The Claude Code hooks (session and question) are not registered. Fix: claude-slack-bridge setup",
     "sidecar": "❌ The session file was not updated in the last 24 hours. Fix: start claude again inside the tmux session",
-    "telegram": "❌ claude-telegram-bridge is older than 0.14.26. Fix: pip install 'claude-telegram-bridge>=0.14.26'",
+    "telegram": "❌ claude-telegram-bridge is older than 0.14.29. Fix: pip install 'claude-telegram-bridge>=0.14.29'",
     "slack_sdk": "❌ slack_sdk is older than 3.51 or missing. Fix: pip install 'slack_sdk>=3.51,<4'",
 }
 OK_KO = {
@@ -55,13 +60,14 @@ OK_KO = {
     "perms": "✅ 설정 폴더 권한은 0700이고 토큰 파일 권한은 0600입니다.",
     "token": "✅ 토큰 꼴이 맞습니다.",
     "auth": "✅ 슬랙 인증에 성공했습니다.",
+    "files": "✅ 사진·파일·음성을 받는 권한(files:read)이 있습니다.",
     "socket": "✅ 소켓 모드 연결을 열었습니다.",
     "tmux": "✅ tmux가 있습니다.",
     "session": "✅ tmux 세션 claude가 있습니다.",
     "screen": "✅ 그 창에 Claude Code 화면이 있습니다.",
-    "hook": "✅ SessionStart 훅이 등록되어 있습니다.",
+    "hook": "✅ Claude Code 훅(세션·질문)이 등록되어 있습니다.",
     "sidecar": "✅ 세션 파일이 최근 24시간 안에 갱신되었습니다.",
-    "telegram": "✅ claude-telegram-bridge 버전이 0.14.26 이상입니다.",
+    "telegram": "✅ claude-telegram-bridge 버전이 0.14.29 이상입니다.",
     "slack_sdk": "✅ slack_sdk 버전이 3.51 이상입니다.",
 }
 OK_EN = {
@@ -69,13 +75,14 @@ OK_EN = {
     "perms": "✅ Config directory is mode 0700 and the token file is mode 0600.",
     "token": "✅ Token shape is valid.",
     "auth": "✅ Slack auth.test succeeded.",
+    "files": "✅ The Slack app can receive photos, files, and voice (files:read).",
     "socket": "✅ Socket Mode connection opened.",
     "tmux": "✅ tmux is installed.",
     "session": "✅ tmux session claude exists.",
     "screen": "✅ That window shows Claude Code.",
-    "hook": "✅ SessionStart hook is registered.",
+    "hook": "✅ The Claude Code hooks (session and question) are registered.",
     "sidecar": "✅ The session file was updated in the last 24 hours.",
-    "telegram": "✅ claude-telegram-bridge is 0.14.26 or newer.",
+    "telegram": "✅ claude-telegram-bridge is 0.14.29 or newer.",
     "slack_sdk": "✅ slack_sdk is 3.51 or newer.",
 }
 NEXT_KO = (
@@ -89,7 +96,7 @@ NEXT_EN = (
     "Next: run claude-slack-bridge start in another window",
 )
 CHECK_ORDER = (
-    "config", "perms", "token", "auth", "socket", "tmux", "session",
+    "config", "perms", "token", "auth", "files", "socket", "tmux", "session",
     "screen", "hook", "sidecar", "telegram", "slack_sdk",
 )
 
@@ -97,8 +104,7 @@ CHECK_ORDER = (
 def detect_lang(explicit: str | None) -> str:
     if explicit in ("ko", "en"):
         return explicit
-    loc = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
-    return "ko" if loc.split(".")[0].lower().startswith("ko") else "en"
+    return system_lang()
 
 
 def fail_text(lang: str, key: str) -> str:
@@ -220,8 +226,19 @@ def _import_bridge_setup() -> Any:
     return bridge_setup
 
 
+QUESTION_HOOK = "claude-askq-sidecar.sh"
+
+
+def _install_question_hook(bridge_setup: Any, hook_file: Path, settings_file: Path) -> None:
+    """Claude Code writes a question to its transcript only after it is answered. This hook saves it when it opens."""
+    question_hook = hook_file.with_name(QUESTION_HOOK)
+    if not question_hook.exists():
+        bridge_setup.install_session_start_hook(question_hook, lambda: bridge_setup.packaged_hook(QUESTION_HOOK))
+    bridge_setup.merge_hook(settings_file, question_hook, event="PreToolUse", matcher="AskUserQuestion", timeout=5)
+
+
 def _install_hook() -> None:
-    """Install the Telegram bridge SessionStart hook. Skip a hook that is already registered."""
+    """Install the two Claude Code hooks. Skip a hook that is already registered."""
     bridge_setup = _import_bridge_setup()
     install_session_start_hook = bridge_setup.install_session_start_hook
     hook_registered = bridge_setup.hook_registered
@@ -230,6 +247,7 @@ def _install_hook() -> None:
     settings_file = bridge_setup.default_settings_file()
     if not hook_file.exists():
         install_session_start_hook(hook_file)
+    _install_question_hook(bridge_setup, hook_file, settings_file)
     settings, mode = bridge_setup.load_settings(settings_file)
     if hook_registered(settings, hook_file):
         return
@@ -254,7 +272,8 @@ def _hook_registered() -> bool:
     if not hook_file.is_file():
         return False
     settings, _mode = bridge_setup.load_settings(bridge_setup.default_settings_file())
-    return bool(bridge_setup.hook_registered(settings, hook_file))
+    return bool(bridge_setup.hook_registered(settings, hook_file)
+                and bridge_setup.hook_registered(settings, hook_file.with_name(QUESTION_HOOK), "PreToolUse"))
 
 
 def _sidecar_path() -> Path:
@@ -306,8 +325,11 @@ def _prompts(lang: str) -> tuple[str, str, str, str]:
 
 def cmd_setup(runtime: Runtime, lang: str) -> int:
     bot_prompt, app_prompt, guide, user_prompt = _prompts(lang)
-    bot = runtime.getpass(bot_prompt).strip()
-    app = runtime.getpass(app_prompt).strip()
+    saved = _read_json(tokens_file()) or {}
+    if saved:
+        print("이미 저장한 값을 그대로 쓰려면 Enter만 누르세요." if lang == "ko" else "Press Enter to keep a saved value.")
+    bot = runtime.getpass(bot_prompt).strip() or str(saved.get("bot_token") or "")
+    app = runtime.getpass(app_prompt).strip() or str(saved.get("app_token") or "")
     if not (_bot_shape(bot) and _app_shape(app)):
         print(fail_text(lang, "token"))
         return 1
@@ -322,7 +344,8 @@ def cmd_setup(runtime: Runtime, lang: str) -> int:
         print(fail_text(lang, "auth"))
         return 1
     print(guide)
-    user = runtime.ask(user_prompt).strip()
+    known = (_read_json(config_file()) or {}).get("allowed_user_ids") or [""]
+    user = runtime.ask(user_prompt).strip() or str(known[0])
     if not (user.startswith("U") and len(user) > 1):
         print(fail_text(lang, "config"))
         return 1
@@ -381,15 +404,20 @@ def _perms_ok() -> bool:
         return False
 
 
-def _try_auth(runtime: Runtime, tokens: Any) -> bool:
+def _try_auth(runtime: Runtime, tokens: Any) -> tuple[bool, bool]:
+    """(auth.test succeeded, the bot token has files:read). Slack lists the scopes in a response header."""
     if not _token_shape(tokens):
-        return False
+        return False, False
     try:
         auth = runtime.web_client(token=tokens["bot_token"]).auth_test()
         team = auth.get("team_id")
     except Exception:
-        return False
-    return bool(team) and str(team).startswith("T")
+        return False, False
+    if not (team and str(team).startswith("T")):
+        return False, False
+    headers = getattr(auth, "headers", None) or {}
+    granted = next((value for name, value in headers.items() if name.lower() == "x-oauth-scopes"), "")
+    return True, "files:read" in [scope.strip() for scope in str(granted).split(",")]
 
 
 def _try_socket(runtime: Runtime, tokens: Any) -> bool:
@@ -424,11 +452,13 @@ def cmd_doctor(runtime: Runtime, lang: str) -> int:
         hook_ok = bool(runtime.hook_registered())
     except Exception:
         hook_ok = False
+    auth_ok, files_ok = _try_auth(runtime, tokens)
     results = {
         "config": _config_shape(_read_json(config_file())),
         "perms": _perms_ok(),
         "token": _token_shape(tokens),
-        "auth": _try_auth(runtime, tokens),
+        "auth": auth_ok,
+        "files": files_ok,
         "socket": _try_socket(runtime, tokens),
         "tmux": tmux_ok,
         "session": session_ok,
@@ -520,8 +550,15 @@ def _foreground(runtime: Runtime, lang: str) -> int:
         return 1
     port = SlackSdkPort(secret["bot_token"])
     session = SlackSession(clb, clb_config)
-    app = BridgeApp(cfg, BOT_KEY, secret["bot_user_id"], port, session, folder)
-    run_socket_mode(app, secret["app_token"], secret["bot_token"])
+    app = BridgeApp(cfg, BOT_KEY, secret["bot_user_id"], port, session, folder, lang=lang)
+    # slack_sdk 가 「작업 중」을 켤 때마다 이 경고를 찍는다. 동작에는 문제가 없고 손님에게는 고장으로 보인다.
+    warnings.filterwarnings("ignore", message=r"assistant\.threads\.setStatus is deprecated")
+    print("브릿지를 켰습니다. 슬랙에서 앱에 1:1 글을 보내 보세요. 끄려면 Ctrl+C를 누르세요." if lang == "ko"
+          else "The bridge is running. Send the app a direct message in Slack. Press Ctrl+C to stop.", flush=True)
+    try:
+        run_socket_mode(app, secret["app_token"], secret["bot_token"])
+    except KeyboardInterrupt:
+        print("브릿지를 껐습니다." if lang == "ko" else "The bridge stopped.")
     return 0
 
 

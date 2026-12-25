@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+from .words import say
+
 import json
 import os
 import re
@@ -28,18 +30,21 @@ import terminal_turn_mirror  # 텔레그램 터미널 입력 카드와 같은 �
 from bridge_flow_progress import public_progress_text
 
 from . import approval
-from .text import ROOM_HEADER_RE, redact, split_message
+from .text import ROOM_HEADER_RE, is_stop_record, redact, split_message
 
 Origin = Literal["telegram", "slack_dm", "slack_channel", "terminal", "meeting_room"]
 _ORIGINS = ("telegram", "slack_dm", "slack_channel", "terminal", "meeting_room")
 
 # 이 파일이 있으면 거울만 멈춘다(설계 §7.13). 꺼진 동안의 기록은 다시 켜도 올리지 않는다.
 MIRROR_OFF_PATH = Path.home() / ".claude" / "state" / "slack-mirror.off"
-TELEGRAM_HEADER = "📱 텔레그램:"
-TERMINAL_HEADER = "⌨️ 터미널:"
+TELEGRAM_HEADER = say("📱 텔레그램:",
+    "📱 Telegram:")
+TERMINAL_HEADER = say("⌨️ 터미널:",
+    "⌨️ Terminal:")
 ROOM_MIRROR_HEADER = "🏛 회의실:"
 ASKED_KEEP = 50  # 질문 글감으로 내준 tool_use id 를 기억하는 개수(답함 글감을 가려내는 데 쓴다)
-PHOTO_LINE = "(사진)"
+PHOTO_LINE = say("(사진)",
+    "(photo)")
 # 텔레그램 브릿지 사이드카 첨부(UserPromptSubmit 훅)의 표시 글.
 TELEGRAM_ORIGIN_MARK = "Telegram-origin prompt"
 # 입력 기록 뒤 훅 첨부(텔레그램 표시)를 기다리는 시간. 실측: 첨부는 입력 0.2초 뒤, 첫 답 기록은 중앙값 10초 뒤.
@@ -47,7 +52,7 @@ INPUT_SETTLE_SECONDS = 5.0
 # 이보다 오래된 기록은 따라 읽기만 하고 올리지 않는다 — 오래 꺼져 있던 동안 밀린 기록, 되살린(--resume) 옛 대화.
 STALE_SECONDS = 600.0
 # slack_bridge/text.py prompt_header 가 만드는 첫 줄 `[슬랙 · <채널> · <ts>]`.
-_SLACK_HEADER_RE = re.compile(r"^\[슬랙 · (?P<where>[^·\]]+) · (?P<ts>[0-9.]+)\]$")
+_SLACK_HEADER_RE = re.compile(r"^\[(?:슬랙|Slack) · (?P<where>[^·\]]+) · (?P<ts>[0-9.]+)\]$")
 # 봉투 모드(사이드카 꺼짐) 텔레그램 프롬프트의 첫 줄 — clb envelope_prompt 의 `<clb-…/>` 표시.
 _ENVELOPE_RE = re.compile(r"<clb-[0-9a-f]{8,64}/>")
 # Claude Code 붙여넣기 포장 — 텔레그램 브릿지 transcript_prompt_hashes 와 같은 식(앞뒤 id 가 같을 때만).
@@ -55,9 +60,12 @@ _PASTED_RE = re.compile(r'\s*<pasted_content id="([A-Za-z0-9_-]+)">\r?\n(.*?)\r?
 # claude-telegram-bridge.py TELEGRAM_MEDIA_PROMPT_PREFIXES 의 첫 줄 넷 → 슬랙에 보일 라벨.
 _MEDIA_LABELS = {
     "[Telegram image received]": PHOTO_LINE,
-    "[Telegram audio received]": "(음성)",
-    "[Telegram video received]": "(동영상)",
-    "[Telegram file received]": "(파일)",
+    "[Telegram audio received]": say("(음성)",
+    "(voice)"),
+    "[Telegram video received]": say("(동영상)",
+    "(video)"),
+    "[Telegram file received]": say("(파일)",
+    "(file)"),
 }
 _MEDIA_KEY_RE = re.compile(r"(local_path|media_kind|thumbnail_path|metadata):")
 _TRANSCRIPT_RE = re.compile(r"(?:audio_)?transcript:[ \t]*\n(.*)\Z", re.DOTALL)
@@ -136,6 +144,7 @@ def classify_origin(user_record: dict, attachments: list[dict]) -> Origin:
     if any(_telegram_mark(record) for record in attachments):
         return "telegram"
     text, _ = _input_parts(user_record)
+    text = _unwrap_pasted(text)  # 여러 줄·긴 글은 싸여서 남는다. 안 벗기면 슬랙 글을 터미널 글로 본다
     if _ENVELOPE_RE.fullmatch(_first_line(text)):
         return "telegram"
     if ROOM_HEADER_RE.match(_first_line(text)):
@@ -318,6 +327,18 @@ class TranscriptMirror:
                            post.get("question"), post.get("answer"), bool(post.get("is_error")))
                 for post in out]
 
+    def open_question(self, tool_use_id: str, questions: list) -> MirrorPost | None:
+        """아직 답하지 않은 질문의 카드 글감. 한 질문에 한 번만 준다 — 답한 뒤 기록에 나타나도 다시 올리지 않는다."""
+        state = json.loads(self._saved) if self._saved else None
+        if state is None or tool_use_id in state["asked"] or self.off_path.exists():
+            return None
+        if not approval.card_eligible({"questions": questions}) or not str(questions[0].get("question") or "").strip():
+            return None
+        state["asked"] = (state["asked"] + [tool_use_id])[-ASKED_KEEP:]
+        self._store(state)
+        return MirrorPost(f"mirror-ask:{tool_use_id}", approval.card_text(questions[0], buttons=False), "question",
+                          tool_use_id, questions[0])
+
     def _store(self, state: dict) -> None:
         saved = json.dumps(state, ensure_ascii=False, sort_keys=True)
         if saved != self._saved:
@@ -383,7 +404,7 @@ class TranscriptMirror:
             return False
         if record.get("isCompactSummary"):
             return False
-        if self.clb.is_native_interruption(record):
+        if self.clb.is_native_interruption(record) or is_stop_record(record):
             return False
         text, image = _input_parts(record)
         if self.clb.is_local_command_record(record) and not text.lstrip().startswith(_SLASH_INPUT_PREFIXES):
@@ -398,6 +419,8 @@ class TranscriptMirror:
         _, record, attachments = pending
         origin = classify_origin(record, attachments)
         text, image = _input_parts(record)
+        if origin != "terminal":
+            text = _unwrap_pasted(text)
         if record.get("type") == "user":  # 바쁜 턴에 끼어든 입력(queued_command)은 턴 출처를 바꾸지 않는다
             header = _slack_header(text) if origin == "slack_dm" else None
             state["turn"] = {"origin": origin, "slack_ts": header[1] if header else None}
@@ -530,6 +553,8 @@ class TranscriptMirror:
         for text in texts:
             if isinstance(text, dict):
                 n += 1
+                if text["tool_use_id"] in state["asked"]:
+                    continue  # 떠 있을 때 이미 올렸다(open_question)
                 state["queue"].append({"key": self._post_key(uuid, n), "text": approval.card_text(text["question"], buttons=False),
                                        "kind": "question", "tool_use_id": text["tool_use_id"], "question": text["question"]})
                 state["asked"] = (state["asked"] + [text["tool_use_id"]])[-ASKED_KEEP:]

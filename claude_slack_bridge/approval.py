@@ -1,6 +1,8 @@
 """슬랙 1:1 승인 카드 — 글·블록·저장 (순수, 의존 없음)."""
 from __future__ import annotations
 
+from .words import say
+
 import json
 import os
 import re
@@ -13,17 +15,28 @@ from .text import redact
 BUTTONS_ON_PATH = Path.home() / ".claude" / "state" / "slack-approval-buttons.on"
 ACTION_PREFIX = "approval:"
 
-QUESTION_HEADER = "❓ 승인 카드"
-QUESTION_HINT = "텔레그램에서 눌러 주세요."
-BUTTON_HINT = "슬랙이나 텔레그램 어디서 눌러도 돼요."
-TRUNCATED_NOTE = "…(원문이 길어 여기까지 보여요. 전체는 텔레그램 카드에 있어요.)"
-PRESSED_NOTE = "✅ 슬랙에서 「{label}」을 눌렀어요 · {hhmm}"
-CHANGED_NOTE = "이 카드는 이미 답했거나 바뀌었어요. 텔레그램이나 터미널을 봐 주세요."
-UNRESOLVED_NOTE = "눌렀지만 터미널 카드가 아직 열려 있어요. 텔레그램에서 확인해 주세요."
-FAILED_NOTE = "못 눌렀어요({reason}). 텔레그램에서 눌러 주세요."
-ANSWERED_NOTE = "✅ 답함: {answer}"
-CLOSED_NOTE = "✖ 카드가 닫혔어요."
-OFF_NOTE = "단추가 꺼져 있어요. 텔레그램에서 눌러 주세요."
+QUESTION_HEADER = say("❓ 질문",
+    "❓ Question")
+QUESTION_HINT = say("클로드 창에서 답해 주세요.",
+    "Answer in the Claude Code window.")
+BUTTON_HINT = say("여기서 누르거나 클로드 창에서 답해 주세요.",
+    "Press here, or answer in the Claude Code window.")
+TRUNCATED_NOTE = say("…(길어서 여기까지 보여요. 전체는 클로드 창에 있어요.)",
+    "…(Cut here. The rest is in the Claude Code window.)")
+PRESSED_NOTE = say("✅ 슬랙에서 고름: {label} · {hhmm}",
+    "✅ Chosen in Slack: {label} · {hhmm}")
+CHANGED_NOTE = say("이 질문은 이미 답했거나 바뀌었어요. 클로드 창을 봐 주세요.",
+    "This question was already answered or has changed. Look at the Claude Code window.")
+UNRESOLVED_NOTE = say("눌렀지만 질문이 아직 열려 있어요. 클로드 창을 봐 주세요.",
+    "Pressed, but the question is still open. Look at the Claude Code window.")
+FAILED_NOTE = say("못 눌렀어요({reason}). 클로드 창에서 답해 주세요.",
+    "Could not press it ({reason}). Answer in the Claude Code window.")
+ANSWERED_NOTE = say("✅ 답함: {answer}",
+    "✅ Answered: {answer}")
+CLOSED_NOTE = say("✖ 질문이 닫혔어요.",
+    "✖ The question was closed.")
+OFF_NOTE = say("단추가 꺼져 있어요. 클로드 창에서 답해 주세요.",
+    "Buttons are off. Answer in the Claude Code window.")
 
 SECTION_CHUNK = 2900   # 글 3,000자 한도 안에서 나누는 단위
 BODY_CHUNK = 2800      # 코드 펜스·머리·끝 안내가 붙어도 3,000자 안
@@ -38,7 +51,8 @@ _NEGATION_RE = re.compile(r"안\s*함|안\s*해|안\s*할|않|취소|거절|거�
 
 
 def buttons_enabled(path: Path = BUTTONS_ON_PATH) -> bool:
-    return path.exists()
+    """Buttons are on unless the user creates slack-approval-buttons.off next to the state files."""
+    return not path.with_suffix(".off").exists()
 
 
 def card_eligible(tool_input: Any) -> bool:
@@ -80,7 +94,7 @@ def card_text(question: dict, *, buttons: bool) -> str:
     for o in _options(question):
         preview = str(o.get("preview") or "")
         if preview.strip():
-            lines += [f"「{_mrkdwn(o.get('label'))}」 원문:", "```", _mrkdwn(preview), "```"]
+            lines += [f"{_mrkdwn(o.get('label'))}:", "```", _mrkdwn(preview), "```"]
     lines.append(BUTTON_HINT if buttons else QUESTION_HINT)
     return "\n".join(lines)
 
@@ -114,7 +128,7 @@ def _button_value(tool_use_id: str, label: str) -> str:
 def _preview_sections(label: str, body: str) -> list[dict]:
     if len(label) > TITLE_LABEL_MAX:
         label = label[:TITLE_LABEL_MAX] + "…"
-    title = f"「{label}」 원문:\n"
+    title = f"{label}:\n"
     room_first = max(SECTION_CHUNK - len(title) - len("```\n\n```"), 1)  # 머리·펜스까지 3,000자 안
     first, rest = body[:room_first], body[room_first:]
     out = [_section(f"{title}```\n{first}\n```")]
